@@ -1,0 +1,454 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>Sakura 3D · Particle Blossom</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; user-select: none; -webkit-user-select: none; }
+    html, body {
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: #09030b;
+      touch-action: none;
+    }
+    canvas {
+      position: fixed;
+      inset: 0;
+      width: 100vw;
+      height: 100vh;
+      display: block;
+    }
+  </style>
+</head>
+<body>
+  <script src="https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.min.js"></script>
+  <script>
+    // Seeded PRNG (mulberry32) para que la forma orgánica sea idéntica siempre
+    function mulberry32(a) {
+      return function() {
+        let t = a += 0x6D2B79F5;
+        t = Math.imul(t ^ (t >>> 15), t | 1);
+        t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+        return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+      };
+    }
+
+    // Textura circular suave para partículas y destellos
+    function glowTexture(r, g, b, hard = false) {
+      const size = 64;
+      const c = document.createElement("canvas");
+      c.width = c.height = size;
+      const ctx = c.getContext("2d");
+      const grad = ctx.createRadialGradient(size/2, size/2, 0, size/2, size/2, size/2);
+      if (hard) {
+        grad.addColorStop(0.0, `rgba(255,255,255,1)`);
+        grad.addColorStop(0.32, `rgba(${r},${g},${b},0.92)`);
+        grad.addColorStop(0.7, `rgba(${r},${g},${b},0.28)`);
+        grad.addColorStop(1.0, `rgba(${r},${g},${b},0)`);
+      } else {
+        grad.addColorStop(0.0, `rgba(${r},${g},${b},0.55)`);
+        grad.addColorStop(0.35, `rgba(${r},${g},${b},0.20)`);
+        grad.addColorStop(1.0, `rgba(${r},${g},${b},0)`);
+      }
+      ctx.fillStyle = grad;
+      ctx.fillRect(0, 0, size, size);
+      const tex = new THREE.CanvasTexture(c);
+      return tex;
+    }
+
+    // Escena y renderizador
+    const scene = new THREE.Scene();
+    scene.fog = new THREE.FogExp2(0x0b030e, 0.045);
+
+    const camera = new THREE.PerspectiveCamera(42, window.innerWidth / window.innerHeight, 0.1, 100);
+    const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: "high-performance" });
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    renderer.setSize(window.innerWidth, window.innerHeight);
+    renderer.setClearColor(0x09030b, 1);
+    document.body.appendChild(renderer.domElement);
+
+    // Contenedores de capas
+    const root = new THREE.Group();
+    scene.add(root);
+
+    const dotTex = glowTexture(255, 195, 225, true);
+    const sparkTex = glowTexture(255, 240, 250, true);
+    const haloTexPink = glowTexture(236, 72, 153, false);
+    const haloTexWarm = glowTexture(255, 185, 120, false);
+
+    // Utilidad para construir nubes de puntos con aparición progresiva
+    function createPointCloud(positions, colors, sizes, baseSize, additive = true) {
+      const geo = new THREE.BufferGeometry();
+      geo.setAttribute("position", new THREE.Float32BufferAttribute(positions, 3));
+      geo.setAttribute("color", new THREE.Float32BufferAttribute(colors, 3));
+      geo.setAttribute("aSize", new THREE.Float32BufferAttribute(sizes, 1));
+
+      const mat = new THREE.ShaderMaterial({
+        uniforms: {
+          uMap: { value: dotTex },
+          uScale: { value: baseSize * Math.min(window.devicePixelRatio || 1, 2) },
+          uOpacity: { value: 1.0 },
+          uReveal: { value: 1.0 }
+        },
+        vertexShader: `
+          attribute float aSize;
+          varying vec3 vColor;
+          varying float vVis;
+          uniform float uScale;
+          uniform float uReveal;
+          void main() {
+            vColor = color;
+            float idx = float(gl_VertexID);
+            vVis = step(0.0, uReveal);
+            vec4 mvPosition = modelViewMatrix * vec4(position, 1.0);
+            gl_PointSize = aSize * uScale / max(0.5, -mvPosition.z);
+            gl_Position = projectionMatrix * mvPosition;
+          }
+        `,
+        fragmentShader: `
+          uniform sampler2D uMap;
+          uniform float uOpacity;
+          varying vec3 vColor;
+          varying float vVis;
+          void main() {
+            vec4 tex = texture2D(uMap, gl_PointCoord);
+            float alpha = tex.a * uOpacity * vVis;
+            if (alpha < 0.02) discard;
+            gl_FragColor = vec4(vColor * tex.rgb, alpha);
+          }
+        `,
+        transparent: true,
+        depthWrite: false,
+        vertexColors: true,
+        blending: additive ? THREE.AdditiveBlending : THREE.NormalBlending
+      });
+
+      const pts = new THREE.Points(geo, mat);
+      pts.userData.total = positions.length / 3;
+      return pts;
+    }
+
+    function pushPoint(pos, col, sz, x, y, z, r, g, b, s) {
+      pos.push(x, y, z);
+      col.push(r, g, b);
+      sz.push(s);
+    }
+
+    const rnd = mulberry32(42137);
+
+    // ==========================================
+    // 1. TALLO PRINCIPAL Y RAMAS (bronce/ámbar)
+    // ==========================================
+    const stemPos = [], stemCol = [], stemSz = [];
+    function addTwig(curvePts, r0, r1, density) {
+      const curve = new THREE.CatmullRomCurve3(curvePts.map(p => new THREE.Vector3(p[0], p[1], p[2])));
+      const steps = Math.floor(curve.getLength() * density);
+      for (let i = 0; i <= steps; i++) {
+        const t = i / steps;
+        const p = curve.getPoint(t);
+        const tangent = curve.getTangent(t);
+        const up = new THREE.Vector3(0, 1, 0);
+        const side = new THREE.Vector3().crossVectors(tangent, up);
+        if (side.lengthSq() < 0.001) side.set(1, 0, 0);
+        side.normalize();
+        const binorm = new THREE.Vector3().crossVectors(tangent, side).normalize();
+        const r = r0 + (r1 - r0) * t;
+        const ring = Math.max(4, Math.floor(r * 140));
+        for (let k = 0; k < ring; k++) {
+          const ang = (k / ring) * Math.PI * 2 + rnd() * 0.4;
+          const rr = r * (0.7 + rnd() * 0.35);
+          const x = p.x + (side.x * Math.cos(ang) + binorm.x * Math.sin(ang)) * rr;
+          const y = p.y + (side.y * Math.cos(ang) + binorm.y * Math.sin(ang)) * rr;
+          const z = p.z + (side.z * Math.cos(ang) + binorm.z * Math.sin(ang)) * rr;
+          const light = 0.55 + 0.45 * Math.sin(ang * 2.0 + t * 5.0);
+          pushPoint(
+            stemPos, stemCol, stemSz,
+            x, y, z,
+            0.78 * light, 0.50 * light, 0.28 * light,
+            0.85 + rnd() * 0.7
+          );
+        }
+      }
+    }
+
+    // Tronco central curvado hacia arriba
+    addTwig([[0.25, -2.5, -0.35], [0.12, -1.3, -0.2], [-0.08, -0.1, -0.1], [-0.02, 0.85, -0.05]], 0.095, 0.038, 120);
+    // Rama derecha hacia flor principal y capullo
+    addTwig([[0.02, 0.2, -0.12], [0.75, 0.55, -0.18], [1.48, 0.85, -0.25], [2.0, 1.05, -0.2]], 0.052, 0.018, 110);
+    // Rama izquierda hacia flor superior izquierda
+    addTwig([[-0.05, 0.15, -0.1], [-0.85, 0.65, -0.25], [-1.55, 1.02, -0.32], [-2.15, 1.2, -0.28]], 0.050, 0.016, 110);
+    // Rama trasera superior
+    addTwig([[-0.02, 0.6, -0.1], [0.35, 1.25, -0.35], [0.82, 1.85, -0.45]], 0.042, 0.014, 100);
+    // Ramitas de soporte hacia cada flor
+    addTwig([[0.0, 0.15, -0.1], [0.0, 0.22, 0.25]], 0.035, 0.016, 90);
+
+    const stemCloud = createPointCloud(stemPos, stemCol, stemSz, 34, true);
+    root.add(stemCloud);
+
+    // ==========================================
+    // 2. HOJAS BRONCE Y CAPULLOS CERRADOS
+    // ==========================================
+    const leafPos = [], leafCol = [], leafSz = [];
+    function addBronzeLeaf(ox, oy, oz, dirX, dirY, dirZ, len, width) {
+      const dir = new THREE.Vector3(dirX, dirY, dirZ).normalize();
+      const up = new THREE.Vector3(0, 1, 0);
+      const side = new THREE.Vector3().crossVectors(dir, up);
+      if (side.lengthSq() < 0.001) side.set(1, 0, 0);
+      side.normalize();
+      const norm = new THREE.Vector3().crossVectors(side, dir).normalize();
+
+      const count = 420;
+      for (let i = 0; i < count; i++) {
+        const u = Math.pow(rnd(), 0.72); // 0 base -> 1 punta
+        const v = (rnd() * 2 - 1);
+        const profile = Math.sin(u * Math.PI) * Math.pow(1 - u, 0.28);
+        const w = v * profile * width;
+        const arch = -Math.pow(u, 1.6) * 0.22 + Math.abs(v) * 0.08 * profile;
+        const x = ox + dir.x * u * len + side.x * w + norm.x * arch;
+        const y = oy + dir.y * u * len + side.y * w + norm.y * arch;
+        const z = oz + dir.z * u * len + side.z * w + norm.z * arch;
+        const edgeGlow = Math.abs(v) > 0.72 ? 1.25 : 0.85;
+        const vein = Math.abs(v) < 0.08 ? 1.3 : 1.0;
+        const k = edgeGlow * vein * (0.65 + 0.35 * u);
+        pushPoint(leafPos, leafCol, leafSz, x, y, z, 0.72 * k, 0.44 * k, 0.22 * k, 0.75 + rnd() * 0.55);
+      }
+    }
+
+    addBronzeLeaf(-1.15, 0.9, -0.32, -0.9, 0.55, -0.2, 1.25, 0.34);
+    addBronzeLeaf(1.3, 0.78, -0.25, 0.85, 0.65, -0.25, 1.15, 0.32);
+    addBronzeLeaf(0.18, -0.65, -0.15, -0.8, -0.3, 0.15, 0.95, 0.26);
+    addBronzeLeaf(0.05, -0.95, -0.12, 0.85, -0.35, -0.2, 0.88, 0.24);
+    addBronzeLeaf(1.75, 0.95, -0.22, 0.4, 0.9, 0.15, 0.78, 0.22);
+
+    function addBud(ox, oy, oz, dirX, dirY, dirZ, size) {
+      const dir = new THREE.Vector3(dirX, dirY, dirZ).normalize();
+      const side = new THREE.Vector3().crossVectors(dir, new THREE.Vector3(0, 1, 0));
+      if (side.lengthSq() < 0.001) side.set(1, 0, 0);
+      side.normalize();
+      const norm = new THREE.Vector3().crossVectors(side, dir).normalize();
+      for (let i = 0; i < 240; i++) {
+        const u = rnd();
+        const a = rnd() * Math.PI * 2;
+        const rad = Math.sin(u * Math.PI) * size * 0.46;
+        const stripe = 0.7 + 0.3 * Math.sin(a * 5.0);
+        const x = ox + dir.x * u * size + (side.x * Math.cos(a) + norm.x * Math.sin(a)) * rad;
+        const y = oy + dir.y * u * size + (side.y * Math.cos(a) + norm.y * Math.sin(a)) * rad;
+        const z = oz + dir.z * u * size + (side.z * Math.cos(a) + norm.z * Math.sin(a)) * rad;
+        pushPoint(leafPos, leafCol, leafSz, x, y, z, 0.98 * stripe, 0.56 * stripe + u * 0.25, 0.78 * stripe + u * 0.18, 0.75 + rnd() * 0.45);
+      }
+    }
+
+    addBud(-2.0, 1.12, -0.28, -0.7, 0.65, 0.1, 0.52);
+    addBud(0.75, 1.75, -0.45, 0.45, 0.85, -0.1, 0.48);
+    addBud(1.92, 1.0, -0.22, 0.78, 0.55, 0.15, 0.44);
+
+    const leafCloud = createPointCloud(leafPos, leafCol, leafSz, 30, true);
+    root.add(leafCloud);
+
+    // ==========================================
+    // 3. FLORES SAKURA 3D (nube de pétalos + estambres)
+    // ==========================================
+    const flowerPos = [], flowerCol = [], flowerSz = [];
+    const innerPos = [], innerCol = [], innerSz = [];
+    const dropPos = [], dropCol = [], dropSz = [];
+
+    function addBlossom(cx, cy, cz, rotX, rotY, rotZ, scale) {
+      const m = new THREE.Matrix4().makeRotationFromEuler(new THREE.Euler(rotX, rotY, rotZ));
+      const center = new THREE.Vector3(cx, cy, cz);
+
+      const petals = 5;
+      for (let p = 0; p < petals; p++) {
+        const baseAngle = (p / petals) * Math.PI * 2 + (rnd() - 0.5) * 0.08;
+        const pCount = 1150;
+        for (let i = 0; i < pCount; i++) {
+          // Distribución orgánica hacia el borde (muesca sakura)
+          const u = Math.pow(rnd(), 0.62);
+          let v = (rnd() * 2 - 1);
+          // Silueta redondeada con muesca central en la punta
+          const widthEnv = Math.sin(Math.pow(u, 0.78) * Math.PI) * 0.62;
+          const notch = u > 0.76 ? (1.0 - Math.exp(-v * v * 16.0)) * (u - 0.76) * 1.15 : 0;
+          const rad = (u - notch * 0.65) * 1.18 * scale;
+          const lat = v * widthEnv * scale;
+
+          // Curvatura 3D tipo copa del pétalo
+          const cupZ = Math.pow(u, 1.45) * 0.28 * scale - Math.abs(v) * 0.09 * scale * u;
+          const local = new THREE.Vector3(
+            Math.cos(baseAngle) * rad - Math.sin(baseAngle) * lat,
+            Math.sin(baseAngle) * rad + Math.cos(baseAngle) * lat,
+            cupZ
+          ).applyMatrix4(m).add(center);
+
+          // Vetas radiales sutiles + degradado del corazón fucsia al borde blanco/rosa
+          const vein = 0.82 + 0.18 * Math.pow(Math.cos(v * Math.PI * 3.5), 2);
+          const isEdge = Math.abs(v) > 0.82 || u > 0.90;
+          const r = (0.92 + 0.08 * u) * vein;
+          const g = (0.28 + 0.64 * Math.pow(u, 0.85) + (isEdge ? 0.18 : 0)) * vein;
+          const b = (0.58 + 0.38 * Math.pow(u, 0.75) + (isEdge ? 0.12 : 0)) * vein;
+          const s = isEdge ? (1.1 + rnd() * 0.7) : (0.72 + rnd() * 0.68);
+
+          pushPoint(flowerPos, flowerCol, flowerSz, local.x, local.y, local.z, r, g, b, s);
+
+          // Pequeñas gotas de rocío sobre la superficie del pétalo
+          if (rnd() > 0.992) {
+            pushPoint(dropPos, dropCol, dropSz, local.x, local.y, local.z + 0.03, 1.0, 0.95, 1.0, 2.4 + rnd() * 1.8);
+          }
+        }
+      }
+
+      // Estambres dorados/ámbar emergiendo del centro fucsia
+      for (let s = 0; s < 34; s++) {
+        const az = rnd() * Math.PI * 2;
+        const radBase = Math.pow(rnd(), 0.6) * 0.16 * scale;
+        const len = (0.26 + rnd() * 0.24) * scale;
+        const steps = 12;
+        for (let k = 0; k < steps; k++) {
+          const t = k / steps;
+          const spread = radBase + t * 0.18 * scale;
+          const local = new THREE.Vector3(
+            Math.cos(az) * spread,
+            Math.sin(az) * spread,
+            t * len + 0.05 * scale
+          ).applyMatrix4(m).add(center);
+          if (k === steps - 1) {
+            // Antera dorada brillante
+            pushPoint(innerPos, innerCol, innerSz, local.x, local.y, local.z, 1.0, 0.78, 0.28, 2.5 + rnd() * 1.2);
+          } else {
+            // Filamento rosa pálido
+            pushPoint(innerPos, innerCol, innerSz, local.x, local.y, local.z, 0.98, 0.55, 0.72, 0.75);
+          }
+        }
+      }
+    }
+
+    // 3 flores principales en composición idéntica al video
+    addBlossom(0.0, 0.15, 0.28, -0.35, 0.08, 0.12, 1.18);     // Grande central
+    addBlossom(-1.35, 0.95, -0.22, -0.25, 0.35, -0.28, 0.88); // Superior izquierda
+    addBlossom(1.22, 0.78, -0.18, -0.32, -0.35, 0.22, 0.94);  // Superior derecha
+
+    const flowerCloud = createPointCloud(flowerPos, flowerCol, flowerSz, 30, true);
+    const innerCloud = createPointCloud(innerPos, innerCol, innerSz, 34, true);
+    const dropCloud = createPointCloud(dropPos, dropCol, dropSz, 36, true);
+    root.add(flowerCloud);
+    root.add(innerCloud);
+    root.add(dropCloud);
+
+    // ==========================================
+    // 4. HALOS DE LUZ ADITIVA Y BOKEH FLOTANTE
+    // ==========================================
+    const halos = [];
+    function addHalo(x, y, z, size, tex, baseOpacity) {
+      const sp = new THREE.Sprite(new THREE.SpriteMaterial({
+        map: tex,
+        transparent: true,
+        opacity: baseOpacity,
+        depthWrite: false,
+        blending: THREE.AdditiveBlending
+      }));
+      sp.position.set(x, y, z);
+      sp.scale.set(size, size, 1);
+      sp.userData.baseOpacity = baseOpacity;
+      root.add(sp);
+      halos.push(sp);
+    }
+
+    addHalo(0.0, 0.25, -0.6, 5.8, haloTexPink, 0.42);
+    addHalo(-1.35, 0.95, -0.6, 3.8, haloTexPink, 0.30);
+    addHalo(1.22, 0.78, -0.6, 3.8, haloTexPink, 0.30);
+    addHalo(0.0, 0.15, 0.35, 1.8, haloTexWarm, 0.22);
+
+    // Partículas bokeh suaves en el espacio 3D
+    const bokeh = [];
+    for (let i = 0; i < 48; i++) {
+      const sp = new THREE.Sprite(new THREE.SpriteMaterial({
+        map: rnd() > 0.35 ? haloTexPink : sparkTex,
+        transparent: true,
+        opacity: 0.15 + rnd() * 0.28,
+        depthWrite: false,
+        blending: THREE.AdditiveBlending
+      }));
+      const sx = (rnd() - 0.5) * 9.0;
+      const sy = (rnd() - 0.4) * 6.5;
+      const sz = (rnd() - 0.5) * 6.0 - 1.5;
+      sp.position.set(sx, sy, sz);
+      const sc = rnd() > 0.75 ? 0.55 + rnd() * 0.55 : 0.12 + rnd() * 0.2;
+      sp.scale.set(sc, sc, 1);
+      sp.userData = { homeY: sy, drift: 0.25 + rnd() * 0.65, phase: rnd() * Math.PI * 2, baseOp: sp.material.opacity };
+      scene.add(sp);
+      bokeh.push(sp);
+    }
+
+    // Reflejo tenue bajo la rama
+    const mirror = new THREE.Sprite(new THREE.SpriteMaterial({
+      map: haloTexPink,
+      transparent: true,
+      opacity: 0.16,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending
+    }));
+    mirror.position.set(0.0, -2.55, -0.35);
+    mirror.scale.set(6.2, 1.6, 1);
+    scene.add(mirror);
+
+    // Control de órbita táctil opcional
+    let drag = false, lastX = 0, orbitBias = 0;
+    window.addEventListener("pointerdown", e => { drag = true; lastX = e.clientX; });
+    window.addEventListener("pointermove", e => {
+      if (!drag) return;
+      orbitBias += (e.clientX - lastX) * 0.005;
+      lastX = e.clientX;
+    });
+    window.addEventListener("pointerup", () => { drag = false; });
+
+    window.addEventListener("resize", () => {
+      camera.aspect = window.innerWidth / window.innerHeight;
+      camera.updateProjectionMatrix();
+      renderer.setSize(window.innerWidth, window.innerHeight);
+    });
+
+    // Animación progresiva (aparece y se queda floreciendo sin caer)
+    const clock = new THREE.Clock();
+    function smooth(t) { return Math.max(0, Math.min(1, t)); }
+
+    function animate() {
+      requestAnimationFrame(animate);
+      const t = clock.getElapsedTime();
+
+      // Aparición escalonada como en el video
+      stemCloud.material.uniforms.uOpacity.value = smooth(t / 1.4);
+      leafCloud.material.uniforms.uOpacity.value = smooth((t - 0.8) / 1.6);
+      flowerCloud.material.uniforms.uOpacity.value = smooth((t - 1.6) / 2.2);
+      innerCloud.material.uniforms.uOpacity.value = smooth((t - 2.4) / 1.6);
+      dropCloud.material.uniforms.uOpacity.value = smooth((t - 3.0) / 1.4) * (0.7 + 0.3 * Math.sin(t * 2.5));
+
+      // Balanceo orgánico suave
+      root.rotation.z = Math.sin(t * 0.75) * 0.025;
+      root.rotation.x = Math.cos(t * 0.55) * 0.018;
+
+      // Respiración de los halos
+      const breathe = 0.88 + 0.14 * Math.sin(t * 1.15);
+      for (const h of halos) {
+        h.material.opacity = h.userData.baseOpacity * breathe * smooth((t - 1.4) / 2.2);
+      }
+
+      // Movimiento suave del bokeh
+      for (const b of bokeh) {
+        b.position.y = b.userData.homeY + Math.sin(t * b.userData.drift + b.userData.phase) * 0.28;
+        b.material.opacity = b.userData.baseOp * (0.65 + 0.35 * Math.sin(t * 1.4 + b.userData.phase));
+      }
+
+      // Cámara: vuelta suave al inicio y luego vista frontal 3D flotando
+      const az = t < 6.0 ? (t / 6.0) * Math.PI * 0.38 - 0.3 + orbitBias : 0.05 + Math.sin((t - 6.0) * 0.28) * 0.22 + orbitBias;
+      const dist = 5.6 + Math.sin(t * 0.3) * 0.35;
+      const elev = 0.45 + Math.sin(t * 0.24) * 0.2;
+      camera.position.set(Math.sin(az) * dist, elev, Math.cos(az) * dist);
+      camera.lookAt(0, 0.35, -0.05);
+
+      renderer.render(scene, camera);
+    }
+
+    animate();
+  </script>
+</body>
+</html>
